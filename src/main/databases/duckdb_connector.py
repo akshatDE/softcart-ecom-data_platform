@@ -34,7 +34,11 @@ class DuckDBConnector:
         if self._conn is None:
             try:
                 self.database_path.parent.mkdir(parents=True, exist_ok=True)
-                self._conn = duckdb.connect(str(self.database_path), read_only=self.read_only)
+                # Readers cannot touch files either: no read_text, COPY or ATTACH.
+                config = {"enable_external_access": "false"} if self.read_only else {}
+                self._conn = duckdb.connect(
+                    str(self.database_path), read_only=self.read_only, config=config
+                )
                 logger.debug(
                     "Opened duckdb at {} (read_only={})", self.database_path, self.read_only
                 )

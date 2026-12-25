@@ -356,9 +356,9 @@ The `/nlp/query` endpoint never trusts the model. Every generated query is:
 1. Stripped of comments and restricted to **exactly one statement**;
 2. Required to be a **SELECT** (CTEs allowed);
 3. Scanned against a **keyword deny-list** (DML/DDL plus DuckDB escape hatches like `ATTACH`, `COPY`, `INSTALL`, `PRAGMA`, `read_csv`);
-4. Checked against a **table allow-list** (the star schema only);
+4. Checked against a **table allow-list** (the star schema only), with the tables listed by DuckDB's own parser;
 5. Capped with an enforced **LIMIT**;
-6. Executed on a **read-only** DuckDB connection under a **query timeout**.
+6. Executed on a **read-only** DuckDB connection, with file access turned off, under a **query timeout**.
 
 `tests/test_nlp_sql_security.py` is the regression suite for these guarantees, including stacked-statement and comment-hidden injection shapes.
 
