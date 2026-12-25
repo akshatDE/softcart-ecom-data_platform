@@ -7,17 +7,22 @@ pass through :class:`SQLValidator` before execution. Defence in depth:
 2. The statement must be a plain ``SELECT`` (CTEs via ``WITH`` are allowed).
 3. A deny-list blocks DDL/DML and DuckDB-specific escape hatches
    (``ATTACH``, ``COPY``, ``INSTALL``, ``PRAGMA``, ...).
-4. Every referenced table must be on the analytics-schema allow-list.
+4. Every referenced table must be on the analytics-schema allow-list. DuckDB's
+   own parser lists them, so none can hide behind a comma or in a subquery.
 5. A ``LIMIT`` is enforced so a single query cannot return unbounded rows.
 
-On top of this the executing connection is opened read-only and wrapped in a
-timeout (see ``nlp_sql_service``), so validation is not the only barrier.
+On top of this the executing connection is opened read-only, without access to
+files, and wrapped in a timeout (see ``nlp_sql_service``), so validation is not
+the only barrier.
 """
 
 from __future__ import annotations
 
+import json
 import re
+from typing import Any
 
+import duckdb
 import sqlparse
 
 from src.main.utility.exceptions import SQLValidationError
@@ -47,12 +52,8 @@ _FORBIDDEN_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
-# Table references directly after FROM/JOIN; subqueries start with '(' and
-# are therefore skipped, then validated via their own FROM clauses.
-_TABLE_PATTERN = re.compile(
-    r"\b(?:from|join)\s+([a-zA-Z_][\w.\"]*)",
-    re.IGNORECASE,
-)
+# Parts of FROM that name no table themselves; what is inside them is checked too.
+_HARMLESS_REFERENCES = frozenset({"JOIN", "SUBQUERY", "EMPTY", "EXPRESSION_LIST"})
 
 _LIMIT_PATTERN = re.compile(r"\blimit\s+(\d+)", re.IGNORECASE)
 
@@ -88,8 +89,9 @@ class SQLValidator:
         statement = str(statements[0]).strip().rstrip(";").strip()
         self._assert_select(statement)
         self._assert_no_forbidden_keywords(statement)
-        self._assert_approved_tables(statement)
-        return self._enforce_limit(statement)
+        tree = self._parse(statement)
+        self._assert_approved_tables(tree)
+        return self._enforce_limit(statement, tree)
 
     def _assert_select(self, statement: str) -> None:
         """Reject anything that is not a SELECT (or WITH ... SELECT)."""
@@ -109,42 +111,82 @@ class SQLValidator:
                 f"Forbidden keyword detected: {match.group(1).upper()!r}."
             )
 
-    def _assert_approved_tables(self, statement: str) -> None:
-        """Every table after FROM/JOIN must be on the allow-list.
+    @staticmethod
+    def _parse(statement: str) -> dict[str, Any]:
+        """Parse with DuckDB itself, so the checks see what will really run."""
+        with duckdb.connect(":memory:") as parser:
+            row = parser.execute("SELECT json_serialize_sql(?::VARCHAR)", [statement]).fetchone()
+        parsed = json.loads(row[0])
+        if parsed["error"] or len(parsed["statements"]) != 1:
+            raise SQLValidationError("The SQL is not one valid SELECT statement.")
+        return parsed["statements"][0]["node"]
 
-        CTE names defined in the statement itself are also allowed, since
-        their contents are validated through their own FROM clauses.
+    def _assert_approved_tables(self, node: Any, visible: frozenset[str] = APPROVED_TABLES) -> None:
+        """Every table in the parsed query must be on the allow-list.
+
+        ``visible`` grows with each CTE, so a CTE can be used by the queries
+        after it but not inside its own definition, where the same name still
+        means a real table.
         """
-        cte_names = {
-            name.lower()
-            for name in re.findall(
-                r"(?:\bwith\s+|,\s*)([a-zA-Z_]\w*)\s+as\s*\(", statement, re.IGNORECASE
-            )
-        }
-        referenced = _TABLE_PATTERN.findall(statement)
-        if not referenced:
-            raise SQLValidationError("Query must reference at least one analytics table.")
-        for raw_name in referenced:
-            name = raw_name.strip('"').lower()
-            if name.startswith("("):
-                continue
-            # Strip a schema/database qualifier if present (e.g. main.fact_sales).
-            unqualified = name.rsplit(".", maxsplit=1)[-1]
-            if unqualified in cte_names:
-                continue
-            if unqualified not in APPROVED_TABLES:
-                raise SQLValidationError(
-                    f"Table {raw_name!r} is not in the approved analytics schema."
-                )
+        if isinstance(node, list):
+            for item in node:
+                self._assert_approved_tables(item, visible)
+        if not isinstance(node, dict):
+            return
+        for cte in (node.get("cte_map") or {}).get("map", []):
+            self._assert_approved_tables(cte["value"], visible)
+            visible = visible | {cte["key"].lower()}
+        if "sample" in node and "alias" in node:  # a table reference
+            self._assert_table_reference(node, visible)
+        for key, value in node.items():
+            if key != "cte_map":
+                self._assert_approved_tables(value, visible)
 
-    def _enforce_limit(self, statement: str) -> str:
-        """Cap an existing LIMIT to the ceiling, or append one."""
-        match = _LIMIT_PATTERN.search(statement)
-        if match:
-            requested = int(match.group(1))
-            if requested > self.max_result_rows:
-                statement = _LIMIT_PATTERN.sub(
-                    f"LIMIT {self.max_result_rows}", statement, count=1
-                )
+    @staticmethod
+    def _assert_table_reference(node: dict[str, Any], visible: frozenset[str]) -> None:
+        """Allow approved tables, CTEs, joins and subqueries; refuse the rest."""
+        if node["type"] in _HARMLESS_REFERENCES:
+            return
+        if node["type"] != "BASE_TABLE":
+            raise SQLValidationError("Only the approved analytics tables can be queried.")
+        parts = (node["catalog_name"], node["schema_name"], node["table_name"])
+        qualified = ".".join(part for part in parts if part)
+        name = node["table_name"].lower()
+        if qualified.lower() == f"main.{name}":
+            allowed = name in APPROVED_TABLES
+        else:
+            allowed = qualified.lower() == name and name in visible
+        if not allowed:
+            raise SQLValidationError(
+                f"Table {qualified!r} is not in the approved analytics schema."
+            )
+
+    def _enforce_limit(self, statement: str, tree: dict[str, Any]) -> str:
+        """Return the statement with its outermost LIMIT at or below the ceiling.
+
+        Every candidate is parsed again before it is trusted. Editing SQL as
+        text can miss: the number may sit inside a string, and an appended
+        LIMIT may end up inside a comment.
+        """
+        if self._is_capped(tree):
             return statement
-        return f"{statement} LIMIT {self.max_result_rows}"
+        cap = f"LIMIT {self.max_result_rows}"
+        candidates = [f"{statement} {cap}"]
+        for last in list(_LIMIT_PATTERN.finditer(statement))[-1:]:
+            candidates.append(statement[:last.start()] + cap + statement[last.end():])
+        candidates.append(f"SELECT * FROM (\n{statement}\n) AS capped {cap}")
+        for candidate in candidates:
+            try:
+                if self._is_capped(self._parse(candidate)):
+                    return candidate
+            except SQLValidationError:
+                continue
+        raise SQLValidationError("The number of rows could not be limited.")
+
+    def _is_capped(self, tree: dict[str, Any]) -> bool:
+        """Whether the outermost LIMIT is a plain number within the ceiling."""
+        for modifier in tree["modifiers"]:
+            if modifier["type"] == "LIMIT_MODIFIER" and modifier["limit"]:
+                requested = (modifier["limit"].get("value") or {}).get("value")
+                return isinstance(requested, int) and requested <= self.max_result_rows
+        return False

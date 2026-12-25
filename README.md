@@ -4,12 +4,12 @@
 
 End-to-end analytics platform pairing a conventional warehouse architecture with local LLM-powered Text-to-SQL.
 
-<a href="https://github.com/akshatDE/softcart-ecom-data_platform">
-  <img src="https://raw.githubusercontent.com/akshatDE/softcart-ecom-data_platform/main/softcart-ecom.png" alt="SoftCart architecture" width="100%" />
-</a>
+[Read the case study](https://akshat-sharma-portfolio-psi.vercel.app/projects/softcart)
+
+<img src="docs/architecture.png" alt="SoftCart pipeline: generate the data, load it into MySQL and MongoDB, clean it in PostgreSQL, build a star schema in DuckDB, and serve it through FastAPI to a dashboard and an AI question box" width="100%" />
 
 - 2 fact tables at order-item grain, 7 conformed dimensions with surrogate keys
-- Two blocking DQ gates backed by a pytest suite that fails the run on violation
+- Two blocking data-quality gates inside the pipeline: 11 SQL checks, and one failure stops the run
 - SQL safety validator: SELECT-only, keyword denylist, table allowlist, injected LIMIT, read-only connection
 - Docker Compose cut contributor setup from ~2 hours to under 10 minutes
 
@@ -61,9 +61,9 @@ All of the above is orchestrated end-to-end by **Apache Airflow** (`softcart_pip
 | API | FastAPI + Uvicorn | Analytics endpoints over the star schema + NLP-to-SQL endpoint |
 | Dashboard | Streamlit + Plotly | Four-tab analytics dashboard, including an "Ask AI" tab |
 | NLP → SQL | Ollama (Qwen, fully local) | Natural-language questions translated into validated DuckDB SQL |
-| Data Quality | Pytest | Accuracy, completeness, consistency, timeliness, uniqueness suites |
+| Data Quality | SQL checks, Pytest | 11 SQL checks gate every pipeline run; pytest suites cover accuracy, completeness, consistency, timeliness and uniqueness on demand |
 | Logging | Loguru | Structured, rotated logs across every service |
-| Containerization | Docker Compose | Nine services on a shared bridge network |
+| Containerization | Docker Compose | Eight services and two one-time setup containers on a shared bridge network |
 
 ---
 
@@ -78,12 +78,15 @@ softcart-ecom-data_platform/
 │   │   ├── order.py                #   Order + order items
 │   │   ├── payment.py              #   Payment (method, status)
 │   │   ├── promotion.py            #   Promotion (percentage / fixed amount)
-│   │   └── sales_channel.py        #   Sales channel (Online, Mobile App, ...)
+│   │   └── sales_channel.py        #   Sales channel (web, mobile, marketplace, ...)
 │   ├── factories/                  # Faker-based generators, realistic distributions
 │   │   ├── customer_factory.py     #   Customers + billing/shipping addresses
 │   │   ├── product_factory.py      #   Catalog documents for MongoDB
 │   │   ├── order_factory.py        #   Orders, items, payments, returns
 │   │   └── promotion_factory.py    #   Promotions with validity windows
+│   ├── generation/                 # The shared generator, used by every platform
+│   │   ├── dataset.py              #   Builds the whole store in memory, writes nothing
+│   │   └── local_sink.py           #   Writes it to CSV and JSON for this pipeline
 │   ├── databases/                  # Connection managers (one per engine)
 │   │   ├── base_sql_connector.py   #   Shared SQLAlchemy engine handling
 │   │   ├── mysql_connector.py      #   MySQL (PyMySQL + SQLAlchemy)
@@ -128,22 +131,28 @@ softcart-ecom-data_platform/
 │   ├── load_data.sh                # Generate + load the source systems only
 │   ├── init_mysql.sh               # Re-apply MySQL schema/seed to a running container
 │   └── init_postgres.sh            # First-boot init (creates Airflow metadata DB)
-├── tests/                          # Pytest suites (also run as Airflow quality gates)
+├── tests/                          # Pytest suites, run on demand (the gates have their own checks)
+│   ├── conftest.py                 #   Skips database tests when a layer is not built yet
 │   ├── test_accuracy.py            #   Totals reconcile, valid emails, refunds ≤ line value
 │   ├── test_completeness.py        #   Required fields and FKs not null
 │   ├── test_consistency.py         #   Cross-system and cross-layer agreement
 │   ├── test_timeliness.py          #   Freshness of audit trail and order dates
 │   ├── test_uniqueness.py          #   PKs, surrogate keys, fact grain (rerun-safe)
+│   ├── test_generation.py          #   Same seed, same data; totals and keys hold
 │   └── test_nlp_sql_security.py    #   SQL-injection regression suite for /nlp/query
 ├── data/
 │   ├── generated/                  # Faker output (CSV + JSON, gitignored)
 │   └── analytics/                  # softcart.duckdb (gitignored)
-├── snowflake-version/              # Placeholder: upcoming Snowflake cloud DWH port
+├── platforms/snowflake/            # Loads the same data into Snowflake Postgres (own README)
+├── docs/
+│   ├── multi-platform-architecture.md  # One generator, many platforms, and the Databricks plan
+│   └── architecture.png            # The diagram at the top of this file
 ├── docker-compose.yml              # MySQL, MongoDB, Postgres, Ollama (+pull),
 │                                   # Airflow (init/webserver/scheduler), API, dashboard
 ├── Dockerfile                      # Shared image for the API and dashboard services
 ├── .env.example                    # Copy to .env; credentials and port overrides
-└── requirements.txt                # Pinned Python dependencies
+├── requirements.txt                # Pinned dependencies for Docker and the host pipeline
+└── pyproject.toml, uv.lock         # Python 3.13 environment for `uv` (Snowflake loader)
 ```
 
 ---
@@ -163,20 +172,20 @@ softcart-ecom-data_platform/
 | `payments` | payment per order — method (credit_card … bank_transfer), amount, status |
 | `returns` | returned items — quantity, refund_amount, reason |
 | `promotions` | promo code, percentage or fixed_amount discount, validity window |
-| `sales_channels` | channel name + type (Online, Mobile App, In-Store, …) |
+| `sales_channels` | channel name + type (web, mobile, marketplace, social, retail) |
 
 **MongoDB — `softcart_catalog`**
 - `products` collection: nested documents with `product_id`, name, brand, category, price, cost, tags, attributes, and variants.
 
 ### Staging Layer (PostgreSQL — `staging` schema)
 
-Truncate-and-reload tables, intentionally without foreign keys — quality problems surface in the data-quality suite rather than as load failures:
+Truncate-and-reload tables, intentionally without foreign keys — quality problems surface in the data-quality checks rather than as load failures:
 
 - `stg_customers`, `stg_customer_addresses` — cleaned replicas of MySQL (addresses denormalized onto the customer for the city/state/country used downstream)
 - `stg_orders`, `stg_order_items`, `stg_payments`, `stg_returns` — cleaned transactional replicas
 - `stg_promotions`, `stg_sales_channels` — reference data
 - `stg_products` — MongoDB documents flattened to rows (attributes kept as JSONB)
-- `etl_audit` — row counts + load timestamps per table, consumed by the timeliness checks
+- `etl_audit` — row counts + load timestamps per table, read by the timeliness tests
 
 ### Analytics Layer (DuckDB — Kimball star schema)
 
@@ -192,10 +201,10 @@ Facts at **order-item grain**; every dimension carries an integer surrogate key 
 - `dim_product` — name, brand, category, unit price and cost
 - `dim_category` — category + parent category
 - `dim_channel` — channel name + type
-- `dim_promotion` — promo code, discount type/value, with a reserved **"No Promotion"** row so facts never need NULL keys
+- `dim_promotion` — promo code, discount type/value, with a reserved **`NONE`** row so facts never need NULL keys
 - `dim_payment_method` — payment method
 
-Plus `pipeline_runs`, a run log used by the timeliness checks and the dashboard footer. The model supports revenue (gross/net), quantity, discount, returns, repeat-purchase, CLV, promotion, product/category, and channel analyses.
+Plus `pipeline_runs`, a run log read by the timeliness tests and the dashboard footer. The model supports revenue (gross/net), quantity, discount, returns, repeat-purchase, CLV, promotion, product/category, and channel analyses.
 
 ---
 
@@ -213,7 +222,7 @@ generate_source_data
                                                        └─→ refresh_serving_layer
 ```
 
-Tasks are thin wrappers around `src/main/services`, so the identical code runs from the CLI and from Airflow. The two quality gates fail the run if the data-quality suite does not pass; `refresh_serving_layer` probes the API to confirm it serves the fresh build.
+Tasks are thin wrappers around `src/main/services`, so the identical code runs from the CLI and from Airflow. Each quality gate fails the run if any of its SQL checks fails (six on staging, five on the star schema); `refresh_serving_layer` probes the API to confirm it serves the fresh build.
 
 ---
 
@@ -234,7 +243,7 @@ Every question maps to a dashboard tab and a dedicated `/analytics/*` API endpoi
 ### Prerequisites
 
 - Docker Desktop with 8 GB+ RAM allocated (Ollama needs a few GB for the model)
-- Optional, for host-side runs: Python 3.12+ and `pip` / `uv`
+- Optional, for host-side runs: Python 3.11 or 3.12 with `pip` (the pinned pandas has no wheel for 3.13)
 
 ### Setup
 
@@ -356,9 +365,9 @@ The `/nlp/query` endpoint never trusts the model. Every generated query is:
 1. Stripped of comments and restricted to **exactly one statement**;
 2. Required to be a **SELECT** (CTEs allowed);
 3. Scanned against a **keyword deny-list** (DML/DDL plus DuckDB escape hatches like `ATTACH`, `COPY`, `INSTALL`, `PRAGMA`, `read_csv`);
-4. Checked against a **table allow-list** (the star schema only);
+4. Checked against a **table allow-list** (the star schema only), with the tables listed by DuckDB's own parser;
 5. Capped with an enforced **LIMIT**;
-6. Executed on a **read-only** DuckDB connection under a **query timeout**.
+6. Executed on a **read-only** DuckDB connection, with file access turned off, under a **query timeout**.
 
 `tests/test_nlp_sql_security.py` is the regression suite for these guarantees, including stacked-statement and comment-hidden injection shapes.
 
@@ -366,13 +375,17 @@ The `/nlp/query` endpoint never trusts the model. Every generated query is:
 
 ## Data Quality
 
-Five dimensions, testable from the command line — the same checks also run *inside* the pipeline as Airflow quality gates:
+The same five dimensions are checked in two places.
+
+**Inside the pipeline**, 11 SQL checks in `data_quality_service.py` run as two Airflow gates: six on staging, then five on the star schema. One failed check stops the run.
+
+**From the command line**, the pytest suites go further:
 
 ```bash
 docker exec softcart-api pytest tests/ -v     # or plain `pytest` on the host
 ```
 
-| Dimension | What is checked |
+| Dimension | What the tests check |
 |-----------|-----------------|
 | **Accuracy** | Order totals = Σ line totals, payments match orders, net = gross − discount, refunds ≤ line value, valid email formats |
 | **Completeness** | Emails, order dates, categories, and fact FKs are not null |
@@ -407,7 +420,10 @@ Database-backed tests skip cleanly if a layer hasn't been built yet.
 - [x] FastAPI serving layer
 - [x] Streamlit dashboard
 - [x] Ollama text-to-SQL analytics with SQL safety validation
-- [ ] Snowflake cloud DWH port (see `snowflake-version/`)
+- [x] One shared data generator for every platform (`src/main/generation`)
+- [x] Snowflake loader: writes the source tables to Snowflake Postgres (`platforms/snowflake`)
+- [ ] Star schema on Snowflake with dbt
+- [ ] Databricks port (plan in `docs/multi-platform-architecture.md`)
 
 ---
 
